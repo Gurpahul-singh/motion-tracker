@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FPGA · Motion Tracker</title>
+
+  <!-- Three.js r152 -->
+ <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.152.2/three.min.js"></script>
+  <!-- Socket.IO client -->
+  <script src="https://cdn.socket.io/4.6.1/socket.io.min.js"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #0d0d1a;;
+      --panel:    #12122a;
+      --border:   #2a2a55;
+      --accent:   #4f8ef7;
+      --green:    #2ecc71;
+      --red:      #e74c3c;
+      --yellow:   #f1c40f;
+      --text:     #cdd4f0;
+      --dim:      #6670a0;
+      --mono:     "JetBrains Mono", "Fira Mono", monospace;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--mono);
+      overflow: hidden;
+    }
+
+    /* ── App Grid ── */
+    .app {
+      display: grid;
+      grid-template-rows: 52px 1fr 112px;
+      height: 100vh;
+    }
+
+    /* ── Header ── */
+    header 
+    {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      z-index: 10;
+    }
+
+    .brand 
+    {
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--accent);
+      text-transform: uppercase;
+    }
+    .brand .sub 
+    {
+      color: var(--dim);
+      font-weight: 400;
+      font-size: 0.68rem;
+      margin-left: 12px;
+    }
+    .status-badge 
+    {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.72rem;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+    }
+    .dot 
+    {
+      width: 9px; height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      transition: background 0.4s, box-shadow 0.4s;
+    }
+    .dot.connected    { background: var(--green);  box-shadow: 0 0 7px var(--green);  }
+    .dot.disconnected { background: var(--red);    box-shadow: 0 0 7px var(--red);    }
+    .dot.simulating   { background: var(--yellow); box-shadow: 0 0 7px var(--yellow); }
+
+    /* simulator notice bar */
+    .sim-bar {
+      display: none;
+      position: absolute;
+      top: 52px; left: 0; right: 0;
+      background: rgba(241,196,15,0.12);
+      border-bottom: 1px solid rgba(241,196,15,0.25);
+      text-align: center;
+      font-size: 0.7rem;
+      letter-spacing: 0.08em;
+      color: var(--yellow);
+      padding: 5px;
+      z-index: 9;
+    }
+    .sim-bar.visible { display: block; }
+
+    /* ── Canvas area ── */
+    .canvas-wrap {
+      position: relative;
+      overflow: hidden;
+      /* This is the key fix: the canvas must have explicit height from its parent */
+    }
+
+    /* canvas fills the wrapper completely */
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .axis-legend {
+      position: absolute;
+      bottom: 14px;
+      right: 16px;
+      font-size: 0.67rem;
+      color: var(--dim);
+      line-height: 1.9;
+      text-align: right;
+      pointer-events: none;
+    }
+    .axis-legend b { color: var(--text); }
+
+    /* ── Footer ── */
+    footer {
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      padding: 0 24px;
+    }
+
+    #data-display {
+      font-size: 0.71rem;
+      line-height: 1.95;
+      color: var(--text);
+      white-space: pre;
+    }
+    #data-display .label {
+      color: var(--accent);
+      font-weight: 700;
+      display: inline-block;
+      width: 96px;
+    }
+    .waiting {
+      color: var(--dim);
+      font-size: 0.76rem;
+      letter-spacing: 0.04em;
+    }
+  </style>
+</head>
+<body>
+
+<div class="app">
+
+  <header>
+    <div class="brand">
+      FPGA <span style="color:var(--dim)">·</span> Motion Tracker
+      <span class="sub">MPU-6050 · I²C → UART → WebSocket → Three.js</span>
+    </div>
+    <div class="status-badge">
+      <div class="dot disconnected" id="status-dot"></div>
+      <span id="status-text">Awaiting connection…</span>
+    </div>
+  </header>
+
+  <!-- Simulator notice — shown automatically when in sim mode -->
+  <div class="sim-bar" id="sim-bar">
+    ⚠ SIMULATOR MODE — Fake IMU data · Set SIMULATE = False in server.py when real hardware is ready
+  </div>
+
+  <div class="canvas-wrap">
+    <canvas id="canvas"></canvas>
+
+    <div class="axis-legend">
+      <b>Roll</b>  → Z rotation<br>
+      <b>Pitch</b> → X rotation<br>
+      <b>Yaw</b>   → Y rotation<br>
+      <br>
+      α = 0.98 complementary filter
+    </div>
+  </div>
+
+  <footer>
+    <div id="data-display">
+      <span class="waiting">⏳  Waiting for sensor data…</span>
+    </div>
+  </footer>
+
+</div>
+
+<script>
+  // Show simulator notice bar when server announces sim mode
+  const simBar = document.getElementById("sim-bar");
+  // This will be called by main.js socket handler
+  window._showSimMode = function() {
+    simBar.classList.add("visible");
+    document.getElementById("status-dot").className = "dot simulating";
+  };
+</script>
+
+<!-- IMU orientation math — must load before main.js -->
+<script src="/static/math.js"></script>
+<!-- Three.js scene + socket handler -->
+<script src="/static/main.js"></script>
+
+</body>
+</html>
